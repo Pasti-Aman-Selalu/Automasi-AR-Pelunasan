@@ -13,6 +13,7 @@ REF_FILE = "Piutang_clean_temp.xlsx"
 REF_SHEET = "Data Bersih"
 OUTPUT_COL_INDEX = 10
 OUTPUT_COL_HEADER = "Cek"
+TOLERANSI_RUPIAH = 0.01
 
 BULAN_MAP = {
     "jan": 1,
@@ -187,13 +188,6 @@ def parse_nominal(val):
         return 0.0
 
 
-def format_numeric_output(val):
-    rounded = round(float(val), 2)
-    if rounded.is_integer():
-        return int(rounded)
-    return rounded
-
-
 def find_df_column(df, target_name):
     target_norm = normalize_header(target_name)
     for col in df.columns:
@@ -224,22 +218,49 @@ def build_piutang_lookup(ref_path):
     if missing:
         raise KeyError(f"--> Kolom tidak ditemukan di {ref_path}: {', '.join(missing)}")
 
-    exact_lookup = {}
-    stripped_lookup = {}
+    exact_no_tgl = {}
+    stripped_no_tgl = {}
+    exact_no_only = {}
+    stripped_no_only = {}
 
     for _, row in df_ref.iterrows():
         no_norm = normalize_no_faktur(row[col_map["No. Faktur"]])
         if not no_norm:
             continue
         tgl_key = parse_tanggal_key(row[col_map["Tgl Faktur"]])
-        nilai_key = round(parse_nominal(row[col_map["Nilai Faktur"]]), 2)
-        sisa_val = parse_nominal(row[col_map["Sisa Piutang"]])
+        nilai_ref = round(parse_nominal(row[col_map["Nilai Faktur"]]), 2)
+        sisa_ref = round(parse_nominal(row[col_map["Sisa Piutang"]]), 2)
 
-        exact_lookup[(no_norm, tgl_key, nilai_key)] = sisa_val
+        record = (nilai_ref, sisa_ref, tgl_key)
         no_stripped = strip_faktur_prefix(no_norm)
-        stripped_lookup[(no_stripped, tgl_key, nilai_key)] = sisa_val
 
-    return exact_lookup, stripped_lookup, len(df_ref)
+        exact_no_tgl[(no_norm, tgl_key)] = record
+        stripped_no_tgl[(no_stripped, tgl_key)] = record
+        exact_no_only.setdefault(no_norm, []).append(record)
+        stripped_no_only.setdefault(no_stripped, []).append(record)
+
+    return exact_no_tgl, stripped_no_tgl, exact_no_only, stripped_no_only, len(df_ref)
+
+
+def cari_faktur_di_referensi(no_norm, tgl_key, nilai_ekstrak, lookups):
+    exact_no_tgl, stripped_no_tgl, exact_no_only, stripped_no_only = lookups
+    no_stripped = strip_faktur_prefix(no_norm)
+
+    if (no_norm, tgl_key) in exact_no_tgl:
+        return exact_no_tgl[(no_norm, tgl_key)], "exact_no_tgl"
+    if (no_stripped, tgl_key) in stripped_no_tgl:
+        return stripped_no_tgl[(no_stripped, tgl_key)], "stripped_no_tgl"
+
+    kandidat = exact_no_only.get(no_norm) or stripped_no_only.get(no_stripped)
+    if kandidat:
+        if len(kandidat) == 1:
+            return kandidat[0], "no_only_tgl_beda"
+        for rec in kandidat:
+            if abs(rec[0] - nilai_ekstrak) <= TOLERANSI_RUPIAH:
+                return rec, "no_only_nilai_sama"
+        return kandidat[0], "no_only_tgl_beda"
+
+    return None, "not_found"
 
 
 def get_target_files(config):
@@ -255,7 +276,7 @@ def get_target_files(config):
     return sorted(glob.glob("Hasil_Ekstrak_Rincian_*_temp.xlsx"))
 
 
-def proses_file_rincian(file_utama, exact_lookup, stripped_lookup):
+def proses_file_rincian(file_utama, lookups):
     if not os.path.exists(file_utama):
         print(f"--> Lewati, file utama '{file_utama}' tidak ditemukan!")
         return
@@ -282,7 +303,9 @@ def proses_file_rincian(file_utama, exact_lookup, stripped_lookup):
         ws.cell(row=1, column=OUTPUT_COL_INDEX, value=OUTPUT_COL_HEADER)
 
         count_lunas = 0
-        count_aktif = 0
+        count_belum_lunas = 0
+        count_sebagian = 0
+        count_cek_nilai = 0
         count_lewati = 0
 
         for row_idx in range(2, ws.max_row + 1):
@@ -292,36 +315,64 @@ def proses_file_rincian(file_utama, exact_lookup, stripped_lookup):
 
             no_norm = normalize_no_faktur(raw_no)
             tgl_key = parse_tanggal_key(raw_tgl)
-            nilai_key = round(parse_nominal(raw_nilai), 2)
+            nilai_ekstrak = round(parse_nominal(raw_nilai), 2)
 
             target_cell = ws.cell(row=row_idx, column=OUTPUT_COL_INDEX)
 
-            if not no_norm and tgl_key is None and nilai_key == 0.0:
+            if not no_norm and tgl_key is None and nilai_ekstrak == 0.0:
                 target_cell.value = None
+                target_cell.number_format = "General"
                 count_lewati += 1
                 continue
 
-            key_exact = (no_norm, tgl_key, nilai_key)
-            key_stripped = (strip_faktur_prefix(no_norm), tgl_key, nilai_key)
+            if not no_norm:
+                target_cell.value = None
+                target_cell.number_format = "General"
+                count_lewati += 1
+                continue
 
-            if key_exact in exact_lookup:
-                sisa_val = format_numeric_output(exact_lookup[key_exact])
-                target_cell.value = sisa_val
-                target_cell.number_format = "#,##0" if isinstance(sisa_val, int) else "#,##0.00"
-                count_aktif += 1
-            elif key_stripped in stripped_lookup:
-                sisa_val = format_numeric_output(stripped_lookup[key_stripped])
-                target_cell.value = sisa_val
-                target_cell.number_format = "#,##0" if isinstance(sisa_val, int) else "#,##0.00"
-                count_aktif += 1
-            else:
+            matched, match_mode = cari_faktur_di_referensi(no_norm, tgl_key, nilai_ekstrak, lookups)
+
+            if matched is None:
                 target_cell.value = "Lunas"
                 target_cell.number_format = "@"
                 count_lunas += 1
+                continue
 
-        ws.column_dimensions["J"].width = max(ws.column_dimensions["J"].width or 0, 16)
+            nilai_ref, sisa_ref, _ = matched
+            if match_mode == "no_only_tgl_beda":
+                print(f"--> Info baris {row_idx}: '{no_norm}' cocok berdasarkan No. Faktur saja (Tgl Faktur berbeda).")
+            if abs(nilai_ref - nilai_ekstrak) > TOLERANSI_RUPIAH:
+                print(
+                    f"--> Info baris {row_idx}: '{no_norm}' Nilai Ekstrak {nilai_ekstrak:,.2f} "
+                    f"!= Nilai Faktur Piutang {nilai_ref:,.2f} | Sisa Piutang {sisa_ref:,.2f}"
+                )
+
+            if sisa_ref <= TOLERANSI_RUPIAH:
+                target_cell.value = "Lunas"
+                target_cell.number_format = "@"
+                count_lunas += 1
+            elif abs(sisa_ref - nilai_ref) <= TOLERANSI_RUPIAH:
+                target_cell.value = "Belum Lunas"
+                target_cell.number_format = "@"
+                count_belum_lunas += 1
+            elif sisa_ref < nilai_ref:
+                terbayar = round(nilai_ref - sisa_ref, 2)
+                target_cell.value = terbayar
+                target_cell.number_format = "#,##0.00"
+                count_sebagian += 1
+            else:
+                target_cell.value = "Cek Nilai"
+                target_cell.number_format = "@"
+                count_cek_nilai += 1
+
+        ws.column_dimensions["J"].width = max(ws.column_dimensions["J"].width or 0, 18)
         wb.save(file_utama)
-        print(f"--> Berhasil! {file_utama} diperbarui | Sisa Piutang: {count_aktif} | Lunas: {count_lunas} | Kosong: {count_lewati}")
+        print(
+            f"--> Berhasil! {file_utama} diperbarui | Belum Lunas: {count_belum_lunas} | "
+            f"Titip Bayar/Sebagian: {count_sebagian} | Lunas: {count_lunas} | "
+            f"Cek Nilai: {count_cek_nilai} | Kosong: {count_lewati}"
+        )
     finally:
         wb.close()
 
@@ -344,15 +395,16 @@ def main():
 
     print(f"--> Membaca file referensi: {REF_FILE}")
     try:
-        exact_lookup, stripped_lookup, total_rows = build_piutang_lookup(REF_FILE)
+        exact_no_tgl, stripped_no_tgl, exact_no_only, stripped_no_only, total_rows = build_piutang_lookup(REF_FILE)
     except Exception as e:
         print(f"--> Error membaca referensi: {e}")
         return
 
     print(f"--> Referensi dimuat: {total_rows} baris data aktif.")
+    lookups = (exact_no_tgl, stripped_no_tgl, exact_no_only, stripped_no_only)
 
     for file_utama in target_files:
-        proses_file_rincian(file_utama, exact_lookup, stripped_lookup)
+        proses_file_rincian(file_utama, lookups)
 
     print("--> Semua proses pengolahan selesai.")
 
