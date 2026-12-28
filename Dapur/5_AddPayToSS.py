@@ -16,6 +16,49 @@ CREDENTIALS_FILE = "credentials.json"
 EXCEL_EPOCH = datetime(1899, 12, 30)
 MAX_TS_TOLERANCE_SEC = 2
 
+DOT_THOUSAND_LOCALES = {
+    "id",
+    "in",
+    "de",
+    "nl",
+    "it",
+    "tr",
+    "vi",
+    "da",
+    "el",
+    "ro",
+    "hr",
+    "sl",
+    "sr",
+    "is",
+    "id_id",
+    "in_id",
+    "de_de",
+    "de_at",
+    "de_li",
+    "nl_nl",
+    "nl_be",
+    "pt_br",
+    "es_es",
+    "es_ar",
+    "es_cl",
+    "es_co",
+    "es_uy",
+    "es_ve",
+    "es_ec",
+    "es_pe",
+    "it_it",
+    "tr_tr",
+    "vi_vn",
+    "da_dk",
+    "el_gr",
+    "ro_ro",
+    "hr_hr",
+    "sl_si",
+    "sr_rs",
+    "is_is",
+}
+
 MONTH_MAP = {
     "jan": "jan",
     "januari": "jan",
@@ -80,6 +123,7 @@ PATTERN_SLASH_DT = re.compile(
     re.IGNORECASE,
 )
 PATTERN_SERIAL_STR = re.compile(r"^\d{5}(?:\.\d+)?$")
+PATTERN_DOT_THOUSANDS = re.compile(r"^-?\d{1,3}(?:\.\d{3})+(?:,\d+)?$")
 
 
 def is_true_flag(val):
@@ -171,6 +215,65 @@ def to_sheet_number(dec_val):
     if dec_val == dec_val.to_integral_value():
         return int(dec_val)
     return float(dec_val)
+
+
+def get_number_format_pattern(dec_val):
+    if dec_val == dec_val.to_integral_value():
+        return "#,##0"
+    norm = dec_val.normalize()
+    plain = format(abs(norm), "f")
+    frac_len = len(plain.split(".", 1)[1]) if "." in plain else 0
+    if frac_len <= 0:
+        return "#,##0"
+    return f"#,##0.{'0' * max(2, frac_len)}"
+
+
+def needs_dot_format(current_raw, dec_val):
+    raw_clean = str(current_raw).replace("\xa0", " ").strip()
+    if abs(dec_val) >= 1000:
+        return not bool(PATTERN_DOT_THOUSANDS.fullmatch(raw_clean))
+    if dec_val != dec_val.to_integral_value():
+        return "," not in raw_clean
+    return False
+
+
+def ambil_locale_spreadsheet(sh):
+    try:
+        meta = sh.fetch_sheet_metadata({"fields": "properties.locale"})
+        return str(meta.get("properties", {}).get("locale", "")).strip()
+    except Exception as e:
+        print(f"--> Peringatan gagal membaca locale Google Sheets: {e}")
+        return ""
+
+
+def is_dot_thousand_locale(locale_str):
+    if not locale_str:
+        return True
+    norm = locale_str.strip().lower().replace("-", "_")
+    return norm in DOT_THOUSAND_LOCALES
+
+
+def buat_request_format_angka(sheet_id, row_idx, col_idx, pattern):
+    return {
+        "repeatCell": {
+            "range": {
+                "sheetId": sheet_id,
+                "startRowIndex": row_idx,
+                "endRowIndex": row_idx + 1,
+                "startColumnIndex": col_idx,
+                "endColumnIndex": col_idx + 1,
+            },
+            "cell": {
+                "userEnteredFormat": {
+                    "numberFormat": {
+                        "type": "NUMBER",
+                        "pattern": pattern,
+                    }
+                }
+            },
+            "fields": "userEnteredFormat.numberFormat",
+        }
+    }
 
 
 def round_datetime_to_second(dt):
@@ -818,6 +921,14 @@ def jalankan_writeback(cfg, gc):
         return
 
     print(f"--> Kolom target '{cfg['col_target']}' ditemukan pada kolom ke-{target_col_idx + 1}.")
+
+    use_number_format = True
+    if cfg["rep_value"]:
+        locale_ss = ambil_locale_spreadsheet(sh)
+        use_number_format = is_dot_thousand_locale(locale_ss)
+        mode_lbl = "numberFormat" if use_number_format else "teks"
+        print(f"--> Locale SS: {locale_ss or 'default'} | Mode ribuan titik: {mode_lbl}")
+
     dt_serials = ambil_serial_kolom_dt(ws, col_dt_idx, len(all_values))
 
     print("--> Mengambil catatan (cell notes) dari Google Sheets...")
@@ -864,6 +975,7 @@ def jalankan_writeback(cfg, gc):
     matched_excel_keys = cocokkan_baris_ss_ke_excel(gs_rows, excel_groups, group_meta)
 
     updates_values = {}
+    format_requests = []
     updates_notes = {}
     matched_count = 0
     skipped_note_count = 0
@@ -891,8 +1003,24 @@ def jalankan_writeback(cfg, gc):
         if cfg["rep_value"]:
             current_cell_raw = row_gs[target_col_idx] if target_col_idx < len(row_gs) else ""
             current_val = parse_angka_desimal(current_cell_raw)
-            if current_val is None or abs(current_val - total_sisa) >= Decimal("0.001"):
-                updates_values[cell_address] = to_sheet_number(total_sisa)
+            val_changed = current_val is None or abs(current_val - total_sisa) >= Decimal("0.001")
+            fmt_needed = needs_dot_format(current_cell_raw, total_sisa)
+            if val_changed or fmt_needed:
+                if use_number_format:
+                    updates_values[cell_address] = to_sheet_number(total_sisa)
+                    format_requests.append(
+                        buat_request_format_angka(
+                            ws.id,
+                            r_idx,
+                            target_col_idx,
+                            get_number_format_pattern(total_sisa),
+                        )
+                    )
+                else:
+                    if abs(total_sisa) >= 1000 or total_sisa != total_sisa.to_integral_value():
+                        updates_values[cell_address] = format_angka_indo(total_sisa)
+                    else:
+                        updates_values[cell_address] = to_sheet_number(total_sisa)
 
         note_lama = ""
         if r_idx < len(cell_notes) and target_col_idx < len(cell_notes[r_idx]):
@@ -948,6 +1076,14 @@ def jalankan_writeback(cfg, gc):
         print(f"--> Berhasil memperbarui {len(updates_values)} nilai sel pada kolom '{cfg['col_target']}'!")
     else:
         print("--> Tidak ada perubahan nilai sel yang perlu diperbarui.")
+
+    if format_requests:
+        print(f"--> Menerapkan format titik ribuan ke {len(format_requests)} sel...")
+        try:
+            ws.spreadsheet.batch_update({"requests": format_requests})
+            print(f"--> Berhasil menerapkan format titik ribuan pada {len(format_requests)} sel!")
+        except Exception as e:
+            print(f"--> Peringatan gagal menerapkan format titik ribuan: {e}")
 
     if updates_notes:
         print(f"--> Mengirimkan {len(updates_notes)} pembaruan catatan (notes) secara BATCH ke Google Sheets...")
