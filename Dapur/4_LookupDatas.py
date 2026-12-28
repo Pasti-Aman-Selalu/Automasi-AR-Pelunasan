@@ -1,19 +1,30 @@
 import configparser
 import glob
+import math
 import os
 import re
+import sys
 import warnings
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from numbers import Integral, Real
 import numpy as np
 import openpyxl
 import pandas as pd
+from openpyxl.utils import get_column_letter
 
 CONFIG_FILE = "config.conf"
 REF_FILE = "Piutang_clean_temp.xlsx"
 REF_SHEET = "Data Bersih"
 OUTPUT_COL_INDEX = 10
 OUTPUT_COL_HEADER = "Cek"
-TOLERANSI_RUPIAH = 0.01
+ORIGIN_FAKTUR_COL_INDEX = 11
+ORIGIN_FAKTUR_COL_HEADER = "Origin Faktur"
+ORIGIN_SISA_COL_INDEX = 12
+ORIGIN_SISA_COL_HEADER = "Origin Sisa"
+TOLERANSI_RUPIAH = Decimal("0.01")
+ANGGAP_TIDAK_DITEMUKAN_LUNAS = True
+EXCEL_EPOCH = datetime(1899, 12, 30)
 
 BULAN_MAP = {
     "jan": 1,
@@ -60,20 +71,17 @@ BULAN_MAP = {
     "december": 12,
 }
 
-BULAN_ENG = {
-    1: "Jan",
-    2: "Feb",
-    3: "Mar",
-    4: "Apr",
-    5: "May",
-    6: "Jun",
-    7: "Jul",
-    8: "Aug",
-    9: "Sep",
-    10: "Oct",
-    11: "Nov",
-    12: "Dec",
-}
+PATTERN_ISO_DATE = re.compile(
+    r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.(\d+))?)?$"
+)
+PATTERN_SLASH_DATE = re.compile(
+    r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.(\d+))?)?$"
+)
+PATTERN_TEXT_DATE = re.compile(r"^(\d{1,2})[\s/-]+([A-Za-z]+)\.?[\s/-]+(\d{2,4})(?:\s.*)?$")
+
+
+def clean_invisible(text):
+    return re.sub(r"[\u200b-\u200d\ufeff]", "", str(text).replace("\xa0", " "))
 
 
 def baca_excel_aman(file_path, sheet_name=0):
@@ -95,13 +103,18 @@ def baca_referensi_piutang(ref_path):
 def normalize_header(text):
     if text is None:
         return ""
-    return " ".join(str(text).split()).lower()
+    return " ".join(clean_invisible(text).split()).lower()
 
 
 def normalize_no_faktur(val):
-    if val is None or (isinstance(val, (float, np.floating)) and pd.isna(val)):
+    if val is None or isinstance(val, bool):
         return ""
-    s = re.sub(r"\s+", "", str(val).strip().lstrip("'")).upper()
+    try:
+        if pd.isna(val):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    s = re.sub(r"\s+", "", clean_invisible(val).strip().lstrip("'")).upper()
     if s in ("", "NAN", "NONE", "NAT"):
         return ""
     return s
@@ -113,57 +126,124 @@ def strip_faktur_prefix(no_faktur_norm):
     return re.sub(r"^(?:INV/)?FPAS/", "", no_faktur_norm)
 
 
+def round_datetime_to_second(dt):
+    base = datetime(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+    ns = dt.microsecond * 1000 + getattr(dt, "nanosecond", 0)
+    if ns >= 500_000_000:
+        base += timedelta(seconds=1)
+    return base
+
+
 def parse_tanggal_key(val):
-    if val is None or (isinstance(val, (float, np.floating)) and pd.isna(val)):
+    if val is None or isinstance(val, bool):
         return None
-    if isinstance(val, (pd.Timestamp, datetime, date)):
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, datetime):
+        dt = round_datetime_to_second(val)
+        return (dt.year, dt.month, dt.day)
+    if isinstance(val, date):
         return (val.year, val.month, val.day)
-    if isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(val, bool):
-        if 1 <= float(val) <= 100000:
-            try:
-                dt = pd.to_datetime(float(val), unit="D", origin="1899-12-30")
-                return (dt.year, dt.month, dt.day)
-            except Exception:
-                return None
-    val_str = str(val).strip()
+    if isinstance(val, Real):
+        fval = float(val)
+        if not math.isnan(fval) and not math.isinf(fval) and 1 <= fval <= 100000:
+            dt = EXCEL_EPOCH + timedelta(seconds=round(fval * 86400))
+            return (dt.year, dt.month, dt.day)
+        return None
+
+    val_str = clean_invisible(val).strip()
     if val_str.lower() in ("", "nan", "none", "nat", "-"):
         return None
-    normalized = re.sub(
-        r"[A-Za-z]+",
-        lambda m: BULAN_ENG.get(BULAN_MAP.get(m.group(0).lower(), 0), m.group(0)),
-        val_str,
-    )
-    normalized = re.sub(r"([A-Za-z])\.", r"\1", normalized)
-    normalized = re.sub(r"\s+", " ", normalized).strip()
-    iso_match = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:\s.*)?$", normalized)
-    try:
-        if iso_match:
-            dt = pd.to_datetime(
-                f"{iso_match.group(1)}-{iso_match.group(2)}-{iso_match.group(3)}",
-                format="%Y-%m-%d",
+
+    m_iso = PATTERN_ISO_DATE.fullmatch(val_str)
+    if m_iso:
+        try:
+            dt = datetime(
+                int(m_iso.group(1)),
+                int(m_iso.group(2)),
+                int(m_iso.group(3)),
+                int(m_iso.group(4) or 0),
+                int(m_iso.group(5) or 0),
+                int(m_iso.group(6) or 0),
             )
+            frac = float("0." + m_iso.group(7)) if m_iso.group(7) else 0.0
+            if frac >= 0.5:
+                dt += timedelta(seconds=1)
+            return (dt.year, dt.month, dt.day)
+        except ValueError:
+            return ("RAW", val_str.lower())
+
+    m_text = PATTERN_TEXT_DATE.match(val_str)
+    if m_text:
+        dy = int(m_text.group(1))
+        mo = BULAN_MAP.get(m_text.group(2).lower())
+        yr = int(m_text.group(3))
+        if yr < 100:
+            yr += 2000
+        if mo is not None:
+            try:
+                dt = date(yr, mo, dy)
+                return (dt.year, dt.month, dt.day)
+            except ValueError:
+                return ("RAW", val_str.lower())
+
+    m_slash = PATTERN_SLASH_DATE.fullmatch(val_str)
+    if m_slash:
+        p1 = int(m_slash.group(1))
+        p2 = int(m_slash.group(2))
+        yr = int(m_slash.group(3))
+        if yr < 100:
+            yr += 2000
+        if p1 > 12:
+            dy, mo = p1, p2
+        elif p2 > 12:
+            mo, dy = p1, p2
         else:
-            dt = pd.to_datetime(normalized, dayfirst=True)
-        if pd.isna(dt):
-            return None
-        return (dt.year, dt.month, dt.day)
-    except Exception:
-        return ("RAW", val_str.lower())
+            dy, mo = p1, p2
+        try:
+            dt = datetime(
+                yr,
+                mo,
+                dy,
+                int(m_slash.group(4) or 0),
+                int(m_slash.group(5) or 0),
+                int(m_slash.group(6) or 0),
+            )
+            frac = float("0." + m_slash.group(7)) if m_slash.group(7) else 0.0
+            if frac >= 0.5:
+                dt += timedelta(seconds=1)
+            return (dt.year, dt.month, dt.day)
+        except ValueError:
+            return ("RAW", val_str.lower())
+
+    return ("RAW", val_str.lower())
+
+
+def quantize_money(dec_val):
+    return dec_val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def parse_nominal(val):
     if val is None or isinstance(val, bool):
-        return 0.0
-    if isinstance(val, (int, float, np.integer, np.floating)):
-        if pd.isna(val):
-            return 0.0
-        return float(val)
-    s = str(val).strip().lstrip("'")
+        return Decimal("0.00")
+    if isinstance(val, Decimal):
+        return Decimal("0.00") if val.is_nan() else quantize_money(val)
+    if isinstance(val, Integral):
+        return quantize_money(Decimal(int(val)))
+    if isinstance(val, Real):
+        fval = float(val)
+        if math.isnan(fval) or math.isinf(fval):
+            return Decimal("0.00")
+        return quantize_money(Decimal(str(fval)))
+    s = clean_invisible(val).strip().lstrip("'")
     if not s or s.lower() in ("nan", "none", "nat", "-"):
-        return 0.0
+        return Decimal("0.00")
     match = re.search(r"-?\d[\d.,]*", s)
     if not match:
-        return 0.0
+        return Decimal("0.00")
     num = match.group(0)
     neg = num.startswith("-")
     if neg:
@@ -174,18 +254,26 @@ def parse_nominal(val):
         else:
             num = num.replace(",", "")
     elif "," in num:
-        if len(num) - num.rfind(",") <= 3:
-            num = num.replace(",", ".")
-        else:
+        if num.count(",") > 1 or len(num) - num.rfind(",") == 4:
             num = num.replace(",", "")
+        else:
+            num = num.replace(",", ".")
     elif "." in num:
-        if num.count(".") > 1 or (len(num) - num.rfind(".") == 4):
+        if num.count(".") > 1 or len(num) - num.rfind(".") == 4:
             num = num.replace(".", "")
+    if neg:
+        num = "-" + num
     try:
-        result = float(num)
-        return -result if neg else result
-    except ValueError:
-        return 0.0
+        return quantize_money(Decimal(num))
+    except InvalidOperation:
+        return Decimal("0.00")
+
+
+def format_numeric_value(dec_val):
+    q = quantize_money(dec_val)
+    if q == q.to_integral_value():
+        return int(q)
+    return float(q)
 
 
 def find_df_column(df, target_name):
@@ -204,8 +292,21 @@ def find_sheet_col_index(sheet, target_name):
     return None
 
 
+def row_has_other_data(ws, row_idx, max_col, skip_cols):
+    for c_idx in range(1, max_col + 1):
+        if c_idx in skip_cols:
+            continue
+        val = ws.cell(row=row_idx, column=c_idx).value
+        if val is not None and clean_invisible(val).strip() != "":
+            return True
+    return False
+
+
 def build_piutang_lookup(ref_path):
     df_ref = baca_referensi_piutang(ref_path)
+    if df_ref.empty:
+        raise ValueError(f"File referensi {ref_path} kosong.")
+
     required = ["No. Faktur", "Tgl Faktur", "Nilai Faktur", "Sisa Piutang"]
     col_map = {}
     missing = []
@@ -216,30 +317,75 @@ def build_piutang_lookup(ref_path):
         else:
             col_map[name] = found
     if missing:
-        raise KeyError(f"--> Kolom tidak ditemukan di {ref_path}: {', '.join(missing)}")
+        raise KeyError(f"Kolom tidak ditemukan di {ref_path}: {', '.join(missing)}")
 
-    exact_no_tgl = {}
-    stripped_no_tgl = {}
-    exact_no_only = {}
-    stripped_no_only = {}
+    agg_exact = {}
+    dup_counts = {}
 
     for _, row in df_ref.iterrows():
         no_norm = normalize_no_faktur(row[col_map["No. Faktur"]])
         if not no_norm:
             continue
         tgl_key = parse_tanggal_key(row[col_map["Tgl Faktur"]])
-        nilai_ref = round(parse_nominal(row[col_map["Nilai Faktur"]]), 2)
-        sisa_ref = round(parse_nominal(row[col_map["Sisa Piutang"]]), 2)
+        nilai_ref = parse_nominal(row[col_map["Nilai Faktur"]])
+        sisa_ref = parse_nominal(row[col_map["Sisa Piutang"]])
+
+        key = (no_norm, tgl_key)
+        if key in agg_exact:
+            prev_n, prev_s = agg_exact[key]
+            agg_exact[key] = (
+                quantize_money(prev_n + nilai_ref),
+                quantize_money(prev_s + sisa_ref),
+            )
+            dup_counts[key] += 1
+        else:
+            agg_exact[key] = (nilai_ref, sisa_ref)
+            dup_counts[key] = 1
+
+    if not agg_exact:
+        raise ValueError(f"Tidak ada baris faktur valid di {ref_path}.")
+
+    exact_no_tgl = {}
+    stripped_no_tgl = {}
+    exact_no_only = {}
+    stripped_no_only = {}
+    dup_groups = 0
+
+    for (no_norm, tgl_key), (nilai_ref, sisa_ref) in agg_exact.items():
+        if dup_counts[(no_norm, tgl_key)] > 1:
+            dup_groups += 1
+            print(
+                f"--> Peringatan referensi: '{no_norm}' muncul "
+                f"{dup_counts[(no_norm, tgl_key)]} kali (tgl {tgl_key}). "
+                "Nilai Faktur dan Sisa Piutang digabung."
+            )
 
         record = (nilai_ref, sisa_ref, tgl_key)
         no_stripped = strip_faktur_prefix(no_norm)
 
         exact_no_tgl[(no_norm, tgl_key)] = record
-        stripped_no_tgl[(no_stripped, tgl_key)] = record
+        sk = (no_stripped, tgl_key)
+        if sk in stripped_no_tgl:
+            prev_n, prev_s, _ = stripped_no_tgl[sk]
+            stripped_no_tgl[sk] = (
+                quantize_money(prev_n + nilai_ref),
+                quantize_money(prev_s + sisa_ref),
+                tgl_key,
+            )
+            print(
+                f"--> Peringatan referensi: konflik prefix '{no_stripped}' "
+                f"(tgl {tgl_key}), nilai digabung pada pencocokan tanpa prefix."
+            )
+        else:
+            stripped_no_tgl[sk] = record
+
         exact_no_only.setdefault(no_norm, []).append(record)
         stripped_no_only.setdefault(no_stripped, []).append(record)
 
-    return exact_no_tgl, stripped_no_tgl, exact_no_only, stripped_no_only, len(df_ref)
+    if dup_groups:
+        print(f"--> Total faktur ganda di referensi yang digabung: {dup_groups}")
+
+    return exact_no_tgl, stripped_no_tgl, exact_no_only, stripped_no_only, len(agg_exact)
 
 
 def cari_faktur_di_referensi(no_norm, tgl_key, nilai_ekstrak, lookups):
@@ -256,7 +402,10 @@ def cari_faktur_di_referensi(no_norm, tgl_key, nilai_ekstrak, lookups):
         if len(kandidat) == 1:
             return kandidat[0], "no_only_tgl_beda"
         for rec in kandidat:
-            if abs(rec[0] - nilai_ekstrak) <= TOLERANSI_RUPIAH:
+            if (
+                abs(rec[0] - nilai_ekstrak) <= TOLERANSI_RUPIAH
+                or abs(rec[1] - nilai_ekstrak) <= TOLERANSI_RUPIAH
+            ):
                 return rec, "no_only_nilai_sama"
         return kandidat[0], "no_only_tgl_beda"
 
@@ -270,21 +419,35 @@ def get_target_files(config):
         sheet_name = str(raw_sn).strip().strip('"').strip("'")
     if sheet_name:
         safe_name = re.sub(r'[\\/*?:"<>|]+', "_", sheet_name).strip()
-        return [f"Hasil_Ekstrak_Rincian_{safe_name}_temp.xlsx"]
+        exact_path = f"Hasil_Ekstrak_Rincian_{safe_name}_temp.xlsx"
+        if os.path.exists(exact_path):
+            return [exact_path]
+        candidates = glob.glob("Hasil_Ekstrak_Rincian*_temp.xlsx")
+        if candidates:
+            safe_low = safe_name.lower()
+            preferred = [p for p in candidates if safe_low in os.path.basename(p).lower()]
+            if preferred:
+                return [max(preferred, key=os.path.getmtime)]
+        print(
+            f"--> Peringatan: file hasil ekstrak untuk sheet '{sheet_name}' "
+            f"('{exact_path}') tidak ditemukan."
+        )
+        return []
     if os.path.exists("Hasil_Ekstrak_Rincian_temp.xlsx"):
         return ["Hasil_Ekstrak_Rincian_temp.xlsx"]
-    return sorted(glob.glob("Hasil_Ekstrak_Rincian_*_temp.xlsx"))
+    return sorted(glob.glob("Hasil_Ekstrak_Rincian*_temp.xlsx"))
 
 
 def proses_file_rincian(file_utama, lookups):
     if not os.path.exists(file_utama):
         print(f"--> Lewati, file utama '{file_utama}' tidak ditemukan!")
-        return
+        return False
 
     print(f"--> Memproses file: {file_utama}")
     wb = openpyxl.load_workbook(file_utama)
     try:
         ws = wb.active
+        orig_max_col = ws.max_column
         col_no = find_sheet_col_index(ws, "No. Faktur")
         col_tgl = find_sheet_col_index(ws, "Tgl Faktur")
         col_nilai = find_sheet_col_index(ws, "Nilai Faktur")
@@ -298,14 +461,27 @@ def proses_file_rincian(file_utama, lookups):
             missing.append("Nilai Faktur")
         if missing:
             print(f"--> Error: Kolom tidak ditemukan di {file_utama}: {', '.join(missing)}")
-            return
+            return False
 
-        ws.cell(row=1, column=OUTPUT_COL_INDEX, value=OUTPUT_COL_HEADER)
+        col_cek = find_sheet_col_index(ws, OUTPUT_COL_HEADER) or OUTPUT_COL_INDEX
+        col_origin_faktur = (
+            find_sheet_col_index(ws, ORIGIN_FAKTUR_COL_HEADER) or ORIGIN_FAKTUR_COL_INDEX
+        )
+        col_origin_sisa = (
+            find_sheet_col_index(ws, ORIGIN_SISA_COL_HEADER) or ORIGIN_SISA_COL_INDEX
+        )
+        skip_cols = {col_cek, col_origin_faktur, col_origin_sisa}
+
+        ws.cell(row=1, column=col_cek, value=OUTPUT_COL_HEADER)
+        ws.cell(row=1, column=col_origin_faktur, value=ORIGIN_FAKTUR_COL_HEADER)
+        ws.cell(row=1, column=col_origin_sisa, value=ORIGIN_SISA_COL_HEADER)
 
         count_lunas = 0
         count_belum_lunas = 0
         count_sebagian = 0
         count_cek_nilai = 0
+        count_tidak_ditemukan = 0
+        count_origin_found = 0
         count_lewati = 0
 
         for row_idx in range(2, ws.max_row + 1):
@@ -315,64 +491,117 @@ def proses_file_rincian(file_utama, lookups):
 
             no_norm = normalize_no_faktur(raw_no)
             tgl_key = parse_tanggal_key(raw_tgl)
-            nilai_ekstrak = round(parse_nominal(raw_nilai), 2)
+            nilai_ekstrak = parse_nominal(raw_nilai)
 
-            target_cell = ws.cell(row=row_idx, column=OUTPUT_COL_INDEX)
+            target_cell = ws.cell(row=row_idx, column=col_cek)
+            origin_faktur_cell = ws.cell(row=row_idx, column=col_origin_faktur)
+            origin_sisa_cell = ws.cell(row=row_idx, column=col_origin_sisa)
 
-            if not no_norm and tgl_key is None and nilai_ekstrak == 0.0:
+            if not no_norm and tgl_key is None and nilai_ekstrak == Decimal("0.00"):
                 target_cell.value = None
                 target_cell.number_format = "General"
+                if row_has_other_data(ws, row_idx, orig_max_col, skip_cols):
+                    origin_faktur_cell.value = 0
+                    origin_sisa_cell.value = 0
+                else:
+                    origin_faktur_cell.value = None
+                    origin_sisa_cell.value = None
+                origin_faktur_cell.number_format = "General"
+                origin_sisa_cell.number_format = "General"
                 count_lewati += 1
                 continue
 
             if not no_norm:
                 target_cell.value = None
                 target_cell.number_format = "General"
+                origin_faktur_cell.value = 0
+                origin_sisa_cell.value = 0
+                origin_faktur_cell.number_format = "General"
+                origin_sisa_cell.number_format = "General"
                 count_lewati += 1
                 continue
 
             matched, match_mode = cari_faktur_di_referensi(no_norm, tgl_key, nilai_ekstrak, lookups)
 
             if matched is None:
-                target_cell.value = "Lunas"
-                target_cell.number_format = "@"
-                count_lunas += 1
+                if ANGGAP_TIDAK_DITEMUKAN_LUNAS:
+                    target_cell.value = "Lunas"
+                    target_cell.number_format = "@"
+                    origin_faktur_cell.value = format_numeric_value(nilai_ekstrak)
+                    origin_sisa_cell.value = 0
+                    origin_faktur_cell.number_format = "General"
+                    origin_sisa_cell.number_format = "General"
+                    count_lunas += 1
+                else:
+                    target_cell.value = "Tidak Ditemukan"
+                    target_cell.number_format = "@"
+                    origin_faktur_cell.value = None
+                    origin_sisa_cell.value = None
+                    origin_faktur_cell.number_format = "General"
+                    origin_sisa_cell.number_format = "General"
+                    count_tidak_ditemukan += 1
+                    print(
+                        f"--> Peringatan baris {row_idx}: '{no_norm}' "
+                        f"tidak ditemukan di {REF_FILE}."
+                    )
                 continue
 
             nilai_ref, sisa_ref, _ = matched
+            origin_faktur_cell.value = format_numeric_value(nilai_ref)
+            origin_sisa_cell.value = format_numeric_value(sisa_ref)
+            origin_faktur_cell.number_format = "General"
+            origin_sisa_cell.number_format = "General"
+            count_origin_found += 1
+
             if match_mode == "no_only_tgl_beda":
-                print(f"--> Info baris {row_idx}: '{no_norm}' cocok berdasarkan No. Faktur saja (Tgl Faktur berbeda).")
-            if abs(nilai_ref - nilai_ekstrak) > TOLERANSI_RUPIAH:
+                print(
+                    f"--> Info baris {row_idx}: '{no_norm}' cocok berdasarkan "
+                    "No. Faktur saja (Tgl Faktur berbeda)."
+                )
+            elif match_mode == "no_only_nilai_sama":
+                print(
+                    f"--> Info baris {row_idx}: '{no_norm}' cocok berdasarkan "
+                    "No. Faktur dan nominal (Tgl Faktur berbeda)."
+                )
+            if (
+                abs(nilai_ref - nilai_ekstrak) > TOLERANSI_RUPIAH
+                and abs(sisa_ref - nilai_ekstrak) > TOLERANSI_RUPIAH
+            ):
                 print(
                     f"--> Info baris {row_idx}: '{no_norm}' Nilai Ekstrak {nilai_ekstrak:,.2f} "
                     f"!= Nilai Faktur Piutang {nilai_ref:,.2f} | Sisa Piutang {sisa_ref:,.2f}"
                 )
 
-            if sisa_ref <= TOLERANSI_RUPIAH:
+            if abs(sisa_ref) <= TOLERANSI_RUPIAH:
                 target_cell.value = "Lunas"
                 target_cell.number_format = "@"
                 count_lunas += 1
+            elif sisa_ref < -TOLERANSI_RUPIAH or sisa_ref > nilai_ref + TOLERANSI_RUPIAH:
+                target_cell.value = "Cek Nilai"
+                target_cell.number_format = "@"
+                count_cek_nilai += 1
             elif abs(sisa_ref - nilai_ref) <= TOLERANSI_RUPIAH:
                 target_cell.value = "Belum Lunas"
                 target_cell.number_format = "@"
                 count_belum_lunas += 1
-            elif sisa_ref < nilai_ref:
-                terbayar = round(nilai_ref - sisa_ref, 2)
-                target_cell.value = terbayar
+            else:
+                terbayar = quantize_money(nilai_ref - sisa_ref)
+                target_cell.value = float(terbayar)
                 target_cell.number_format = "#,##0.00"
                 count_sebagian += 1
-            else:
-                target_cell.value = "Cek Nilai"
-                target_cell.number_format = "@"
-                count_cek_nilai += 1
 
-        ws.column_dimensions["J"].width = max(ws.column_dimensions["J"].width or 0, 18)
+        for c_idx in (col_cek, col_origin_faktur, col_origin_sisa):
+            letter = get_column_letter(c_idx)
+            ws.column_dimensions[letter].width = max(ws.column_dimensions[letter].width or 0, 18)
+
         wb.save(file_utama)
         print(
             f"--> Berhasil! {file_utama} diperbarui | Belum Lunas: {count_belum_lunas} | "
             f"Titip Bayar/Sebagian: {count_sebagian} | Lunas: {count_lunas} | "
-            f"Cek Nilai: {count_cek_nilai} | Kosong: {count_lewati}"
+            f"Tidak Ditemukan: {count_tidak_ditemukan} | Cek Nilai: {count_cek_nilai} | "
+            f"Origin Ditemukan: {count_origin_found} | Kosong: {count_lewati}"
         )
+        return True
     finally:
         wb.close()
 
@@ -380,31 +609,41 @@ def proses_file_rincian(file_utama, lookups):
 def main():
     if not os.path.exists(REF_FILE):
         print(f"--> Error: file referensi '{REF_FILE}' tidak ditemukan!")
-        return
+        sys.exit(1)
 
     config = configparser.ConfigParser(interpolation=None)
     if os.path.exists(CONFIG_FILE):
         config.read(CONFIG_FILE, encoding="utf-8")
     else:
-        print(f"--> Peringatan: '{CONFIG_FILE}' tidak ditemukan, mencari file Hasil_Ekstrak_Rincian_*_temp.xlsx")
+        print(
+            f"--> Peringatan: '{CONFIG_FILE}' tidak ditemukan, "
+            "mencari file Hasil_Ekstrak_Rincian*_temp.xlsx"
+        )
 
     target_files = get_target_files(config)
     if not target_files:
-        print("--> Lewati, tidak ada file Hasil_Ekstrak_Rincian_*_temp.xlsx yang ditemukan.")
+        print("--> Lewati, tidak ada file Hasil_Ekstrak_Rincian*_temp.xlsx yang ditemukan.")
         return
 
     print(f"--> Membaca file referensi: {REF_FILE}")
     try:
-        exact_no_tgl, stripped_no_tgl, exact_no_only, stripped_no_only, total_rows = build_piutang_lookup(REF_FILE)
+        exact_no_tgl, stripped_no_tgl, exact_no_only, stripped_no_only, total_rows = (
+            build_piutang_lookup(REF_FILE)
+        )
     except Exception as e:
         print(f"--> Error membaca referensi: {e}")
-        return
+        sys.exit(1)
 
-    print(f"--> Referensi dimuat: {total_rows} baris data aktif.")
+    print(f"--> Referensi dimuat: {total_rows} faktur unik aktif.")
     lookups = (exact_no_tgl, stripped_no_tgl, exact_no_only, stripped_no_only)
 
+    has_error = False
     for file_utama in target_files:
-        proses_file_rincian(file_utama, lookups)
+        if not proses_file_rincian(file_utama, lookups):
+            has_error = True
+
+    if has_error:
+        sys.exit(1)
 
     print("--> Semua proses pengolahan selesai.")
 

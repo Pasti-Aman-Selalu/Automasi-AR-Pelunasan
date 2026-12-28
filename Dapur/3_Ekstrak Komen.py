@@ -9,21 +9,6 @@ import pandas as pd
 CONFIG_FILE = "config.conf"
 FILE_PATTERN = "ORDER Pending*_temp.xlsx"
 
-BULAN_INDO = {
-    1: "JAN",
-    2: "FEB",
-    3: "MAR",
-    4: "APR",
-    5: "MEI",
-    6: "JUN",
-    7: "JUL",
-    8: "AGU",
-    9: "SEP",
-    10: "OKT",
-    11: "NOV",
-    12: "DES",
-}
-
 MARKER_RINCIAN = re.compile(r"DAFTAR\s+RINCIAN\s+FAKTUR\s+AKTIF", re.IGNORECASE)
 PATTERN_FAKTUR = re.compile(
     r"^\s*(?P<no_faktur>[A-Za-z0-9][A-Za-z0-9/._-]*)\s+"
@@ -31,7 +16,10 @@ PATTERN_FAKTUR = re.compile(
     r"(?P<nilai_faktur>\d[\d.,]*)",
     re.IGNORECASE,
 )
-SKIP_MARKERS = ("noted", "note:", "catatan")
+PATTERN_TANGGAL = re.compile(
+    r"^\s*(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}\s+[A-Za-z]{3,9}\.?\s+\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?(?:\s|$)",
+    re.IGNORECASE,
+)
 
 
 def normalize_header(text):
@@ -72,31 +60,15 @@ def parse_nominal(val):
         return 0.0
 
 
-def format_tanggal_custom(val):
-    if val is None:
-        return ""
+def is_valid_timestamp(val):
+    if val is None or isinstance(val, bool):
+        return False
     if isinstance(val, (datetime, date)):
-        return f"{val.day:02d} {BULAN_INDO[val.month]} {val.year % 100:02d}"
+        return True
     raw = str(val).strip()
     if not raw or raw.lower() in ("none", "nan"):
-        return ""
-    date_part = raw.split()[0]
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
-        try:
-            dt = datetime.strptime(date_part, fmt)
-            return f"{dt.day:02d} {BULAN_INDO[dt.month]} {dt.year % 100:02d}"
-        except ValueError:
-            continue
-    slash_match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", date_part)
-    if slash_match:
-        p1 = int(slash_match.group(1))
-        fmt = "%d/%m/%Y" if p1 > 12 else "%m/%d/%Y"
-        try:
-            dt = datetime.strptime(date_part, fmt)
-            return f"{dt.day:02d} {BULAN_INDO[dt.month]} {dt.year % 100:02d}"
-        except ValueError:
-            return raw
-    return raw
+        return False
+    return bool(PATTERN_TANGGAL.match(raw))
 
 
 def get_header_map(sheet):
@@ -211,6 +183,8 @@ def ekstrak_data_order(file_pattern, sheet_name, target_header_name, output_file
 
         total_col_label = target_header_name or "Nominal Nota Belum Lunas"
         extracted_data = []
+        tgl_formats = []
+        skipped_count = 0
 
         for row in sheet.iter_rows(min_row=2):
             row_idx = row[0].row
@@ -224,12 +198,16 @@ def ekstrak_data_order(file_pattern, sheet_name, target_header_name, output_file
             toko = get_cell_text(row, col_toko)
             keterangan = get_cell_text(row, col_ket)
 
-            if not tgl_text and not nama and not toko:
-                continue
-            if tgl_text.lower().startswith(SKIP_MARKERS):
+            if not is_valid_timestamp(tgl_raw) or not nama or not toko:
+                if tgl_text or nama or toko:
+                    skipped_count += 1
                 continue
 
-            tgl_input = format_tanggal_custom(tgl_raw)
+            tgl_format = (
+                cell_tgl.number_format
+                if cell_tgl is not None and cell_tgl.number_format and cell_tgl.number_format != "General"
+                else None
+            )
             cell_target = get_cell(row, col_target)
             total_nominal = parse_nominal(cell_target.value) if cell_target is not None else 0.0
 
@@ -244,7 +222,7 @@ def ekstrak_data_order(file_pattern, sheet_name, target_header_name, output_file
             if matches:
                 for no_faktur, tgl_faktur, nilai_faktur in matches:
                     extracted_data.append({
-                        "Tgl Input": tgl_input,
+                        "Tgl Input": tgl_raw,
                         "Nama": nama,
                         "Toko": toko,
                         total_col_label: total_nominal,
@@ -254,9 +232,10 @@ def ekstrak_data_order(file_pattern, sheet_name, target_header_name, output_file
                         "Status": "OK" if nilai_faktur > 0 else "Check Format Angka",
                         "Keterangan": keterangan,
                     })
+                    tgl_formats.append(tgl_format)
             else:
                 extracted_data.append({
-                    "Tgl Input": tgl_input,
+                    "Tgl Input": tgl_raw,
                     "Nama": nama,
                     "Toko": toko,
                     total_col_label: total_nominal,
@@ -266,10 +245,20 @@ def ekstrak_data_order(file_pattern, sheet_name, target_header_name, output_file
                     "Status": "Tidak Ada Rincian",
                     "Keterangan": keterangan,
                 })
+                tgl_formats.append(tgl_format)
     finally:
         wb.close()
 
-    pd.DataFrame(extracted_data).to_excel(output_file, index=False)
+    with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
+        pd.DataFrame(extracted_data).to_excel(writer, index=False)
+        if writer.sheets:
+            ws_out = next(iter(writer.sheets.values()))
+            for out_row_idx, fmt in enumerate(tgl_formats, start=2):
+                if fmt:
+                    ws_out.cell(row=out_row_idx, column=1).number_format = fmt
+
+    if skipped_count:
+        print(f"--> {skipped_count} baris non-data atau tidak sesuai dilewati.")
     print(f"--> Berhasil! {len(extracted_data)} baris data {label} disimpan ke: {output_file}")
 
 
