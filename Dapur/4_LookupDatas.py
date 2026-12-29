@@ -22,6 +22,7 @@ ORIGIN_FAKTUR_COL_INDEX = 11
 ORIGIN_FAKTUR_COL_HEADER = "Origin Faktur"
 ORIGIN_SISA_COL_INDEX = 12
 ORIGIN_SISA_COL_HEADER = "Origin Sisa"
+ORIGIN_UMUR_JT_COL_HEADER = "Origin Umur JT"
 TOLERANSI_RUPIAH = Decimal("0.01")
 ANGGAP_TIDAK_DITEMUKAN_LUNAS = True
 EXCEL_EPOCH = datetime(1899, 12, 30)
@@ -276,6 +277,47 @@ def format_numeric_value(dec_val):
     return float(q)
 
 
+def parse_umur_jt(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, Integral):
+        return int(val)
+    if isinstance(val, Real):
+        fval = float(val)
+        if math.isnan(fval) or math.isinf(fval):
+            return None
+        if fval.is_integer():
+            return int(fval)
+        return fval
+    if isinstance(val, Decimal):
+        if val.is_nan() or val.is_infinite():
+            return None
+        if val == val.to_integral_value():
+            return int(val)
+        return float(val)
+    s = clean_invisible(val).strip().lstrip("'")
+    if not s or s.lower() in ("nan", "none", "nat", "-"):
+        return None
+    if re.fullmatch(r"-?\d[\d.,]*", s):
+        return format_numeric_value(parse_nominal(s))
+    return s
+
+
+def merge_umur_jt(prev_val, new_val):
+    if prev_val is None:
+        return new_val
+    if new_val is None:
+        return prev_val
+    if isinstance(prev_val, (int, float)) and isinstance(new_val, (int, float)):
+        return max(prev_val, new_val)
+    return prev_val
+
+
 def find_df_column(df, target_name):
     target_norm = normalize_header(target_name)
     for col in df.columns:
@@ -307,7 +349,7 @@ def build_piutang_lookup(ref_path):
     if df_ref.empty:
         raise ValueError(f"File referensi {ref_path} kosong.")
 
-    required = ["No. Faktur", "Tgl Faktur", "Nilai Faktur", "Sisa Piutang"]
+    required = ["No. Faktur", "Tgl Faktur", "Nilai Faktur", "Sisa Piutang", "Umur JT"]
     col_map = {}
     missing = []
     for name in required:
@@ -329,17 +371,19 @@ def build_piutang_lookup(ref_path):
         tgl_key = parse_tanggal_key(row[col_map["Tgl Faktur"]])
         nilai_ref = parse_nominal(row[col_map["Nilai Faktur"]])
         sisa_ref = parse_nominal(row[col_map["Sisa Piutang"]])
+        umur_jt_ref = parse_umur_jt(row[col_map["Umur JT"]])
 
         key = (no_norm, tgl_key)
         if key in agg_exact:
-            prev_n, prev_s = agg_exact[key]
+            prev_n, prev_s, prev_u = agg_exact[key]
             agg_exact[key] = (
                 quantize_money(prev_n + nilai_ref),
                 quantize_money(prev_s + sisa_ref),
+                merge_umur_jt(prev_u, umur_jt_ref),
             )
             dup_counts[key] += 1
         else:
-            agg_exact[key] = (nilai_ref, sisa_ref)
+            agg_exact[key] = (nilai_ref, sisa_ref, umur_jt_ref)
             dup_counts[key] = 1
 
     if not agg_exact:
@@ -351,26 +395,27 @@ def build_piutang_lookup(ref_path):
     stripped_no_only = {}
     dup_groups = 0
 
-    for (no_norm, tgl_key), (nilai_ref, sisa_ref) in agg_exact.items():
+    for (no_norm, tgl_key), (nilai_ref, sisa_ref, umur_jt_ref) in agg_exact.items():
         if dup_counts[(no_norm, tgl_key)] > 1:
             dup_groups += 1
             print(
                 f"--> Peringatan referensi: '{no_norm}' muncul "
                 f"{dup_counts[(no_norm, tgl_key)]} kali (tgl {tgl_key}). "
-                "Nilai Faktur dan Sisa Piutang digabung."
+                "Nilai Faktur dan Sisa Piutang digabung, Umur JT diambil terbesar."
             )
 
-        record = (nilai_ref, sisa_ref, tgl_key)
+        record = (nilai_ref, sisa_ref, tgl_key, umur_jt_ref)
         no_stripped = strip_faktur_prefix(no_norm)
 
         exact_no_tgl[(no_norm, tgl_key)] = record
         sk = (no_stripped, tgl_key)
         if sk in stripped_no_tgl:
-            prev_n, prev_s, _ = stripped_no_tgl[sk]
+            prev_n, prev_s, _, prev_u = stripped_no_tgl[sk]
             stripped_no_tgl[sk] = (
                 quantize_money(prev_n + nilai_ref),
                 quantize_money(prev_s + sisa_ref),
                 tgl_key,
+                merge_umur_jt(prev_u, umur_jt_ref),
             )
             print(
                 f"--> Peringatan referensi: konflik prefix '{no_stripped}' "
@@ -470,11 +515,32 @@ def proses_file_rincian(file_utama, lookups):
         col_origin_sisa = (
             find_sheet_col_index(ws, ORIGIN_SISA_COL_HEADER) or ORIGIN_SISA_COL_INDEX
         )
-        skip_cols = {col_cek, col_origin_faktur, col_origin_sisa}
+        col_origin_umur_jt = find_sheet_col_index(ws, ORIGIN_UMUR_JT_COL_HEADER)
+        if col_origin_umur_jt is None:
+            desired_col = col_origin_sisa + 1
+            if desired_col <= ws.max_column:
+                header_kanan = ws.cell(row=1, column=desired_col).value
+                if header_kanan is not None and clean_invisible(header_kanan).strip() != "":
+                    ws.insert_cols(desired_col)
+                    orig_max_col += 1
+                    if col_no >= desired_col:
+                        col_no += 1
+                    if col_tgl >= desired_col:
+                        col_tgl += 1
+                    if col_nilai >= desired_col:
+                        col_nilai += 1
+                    if col_cek >= desired_col:
+                        col_cek += 1
+                    if col_origin_faktur >= desired_col:
+                        col_origin_faktur += 1
+            col_origin_umur_jt = desired_col
+
+        skip_cols = {col_cek, col_origin_faktur, col_origin_sisa, col_origin_umur_jt}
 
         ws.cell(row=1, column=col_cek, value=OUTPUT_COL_HEADER)
         ws.cell(row=1, column=col_origin_faktur, value=ORIGIN_FAKTUR_COL_HEADER)
         ws.cell(row=1, column=col_origin_sisa, value=ORIGIN_SISA_COL_HEADER)
+        ws.cell(row=1, column=col_origin_umur_jt, value=ORIGIN_UMUR_JT_COL_HEADER)
 
         count_lunas = 0
         count_belum_lunas = 0
@@ -482,6 +548,7 @@ def proses_file_rincian(file_utama, lookups):
         count_cek_nilai = 0
         count_tidak_ditemukan = 0
         count_origin_found = 0
+        count_umur_jt = 0
         count_lewati = 0
 
         for row_idx in range(2, ws.max_row + 1):
@@ -496,6 +563,7 @@ def proses_file_rincian(file_utama, lookups):
             target_cell = ws.cell(row=row_idx, column=col_cek)
             origin_faktur_cell = ws.cell(row=row_idx, column=col_origin_faktur)
             origin_sisa_cell = ws.cell(row=row_idx, column=col_origin_sisa)
+            origin_umur_jt_cell = ws.cell(row=row_idx, column=col_origin_umur_jt)
 
             if not no_norm and tgl_key is None and nilai_ekstrak == Decimal("0.00"):
                 target_cell.value = None
@@ -506,8 +574,10 @@ def proses_file_rincian(file_utama, lookups):
                 else:
                     origin_faktur_cell.value = None
                     origin_sisa_cell.value = None
+                origin_umur_jt_cell.value = None
                 origin_faktur_cell.number_format = "General"
                 origin_sisa_cell.number_format = "General"
+                origin_umur_jt_cell.number_format = "General"
                 count_lewati += 1
                 continue
 
@@ -516,8 +586,10 @@ def proses_file_rincian(file_utama, lookups):
                 target_cell.number_format = "General"
                 origin_faktur_cell.value = 0
                 origin_sisa_cell.value = 0
+                origin_umur_jt_cell.value = None
                 origin_faktur_cell.number_format = "General"
                 origin_sisa_cell.number_format = "General"
+                origin_umur_jt_cell.number_format = "General"
                 count_lewati += 1
                 continue
 
@@ -529,16 +601,20 @@ def proses_file_rincian(file_utama, lookups):
                     target_cell.number_format = "@"
                     origin_faktur_cell.value = format_numeric_value(nilai_ekstrak)
                     origin_sisa_cell.value = 0
+                    origin_umur_jt_cell.value = None
                     origin_faktur_cell.number_format = "General"
                     origin_sisa_cell.number_format = "General"
+                    origin_umur_jt_cell.number_format = "General"
                     count_lunas += 1
                 else:
                     target_cell.value = "Tidak Ditemukan"
                     target_cell.number_format = "@"
                     origin_faktur_cell.value = None
                     origin_sisa_cell.value = None
+                    origin_umur_jt_cell.value = None
                     origin_faktur_cell.number_format = "General"
                     origin_sisa_cell.number_format = "General"
+                    origin_umur_jt_cell.number_format = "General"
                     count_tidak_ditemukan += 1
                     print(
                         f"--> Peringatan baris {row_idx}: '{no_norm}' "
@@ -546,12 +622,16 @@ def proses_file_rincian(file_utama, lookups):
                     )
                 continue
 
-            nilai_ref, sisa_ref, _ = matched
+            nilai_ref, sisa_ref, _, umur_jt_ref = matched
             origin_faktur_cell.value = format_numeric_value(nilai_ref)
             origin_sisa_cell.value = format_numeric_value(sisa_ref)
+            origin_umur_jt_cell.value = umur_jt_ref
             origin_faktur_cell.number_format = "General"
             origin_sisa_cell.number_format = "General"
+            origin_umur_jt_cell.number_format = "General"
             count_origin_found += 1
+            if umur_jt_ref is not None:
+                count_umur_jt += 1
 
             if match_mode == "no_only_tgl_beda":
                 print(
@@ -590,7 +670,7 @@ def proses_file_rincian(file_utama, lookups):
                 target_cell.number_format = "#,##0.00"
                 count_sebagian += 1
 
-        for c_idx in (col_cek, col_origin_faktur, col_origin_sisa):
+        for c_idx in (col_cek, col_origin_faktur, col_origin_sisa, col_origin_umur_jt):
             letter = get_column_letter(c_idx)
             ws.column_dimensions[letter].width = max(ws.column_dimensions[letter].width or 0, 18)
 
@@ -599,7 +679,8 @@ def proses_file_rincian(file_utama, lookups):
             f"--> Berhasil! {file_utama} diperbarui | Belum Lunas: {count_belum_lunas} | "
             f"Titip Bayar/Sebagian: {count_sebagian} | Lunas: {count_lunas} | "
             f"Tidak Ditemukan: {count_tidak_ditemukan} | Cek Nilai: {count_cek_nilai} | "
-            f"Origin Ditemukan: {count_origin_found} | Kosong: {count_lewati}"
+            f"Origin Ditemukan: {count_origin_found} | Umur JT Terisi: {count_umur_jt} | "
+            f"Kosong: {count_lewati}"
         )
         return True
     finally:

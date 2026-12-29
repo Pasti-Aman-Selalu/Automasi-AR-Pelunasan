@@ -113,8 +113,13 @@ PATTERN_FAKTUR_NOTE = re.compile(
     re.IGNORECASE,
 )
 PATTERN_TTP_BYR = re.compile(r"(Ttp\s+Byr\s*:\s*)(-?\d[\d.,]*)", re.IGNORECASE)
-PATTERN_UMUR_HARI = re.compile(r"(\t+|\s+)(\d+(?:\t+|\s+)HR\b.*)$", re.IGNORECASE)
+PATTERN_UMUR_HARI = re.compile(r"(\t+|\s+)(-?\d[\d.,]*(?:\t+|\s+)HR\b.*)$", re.IGNORECASE)
+PATTERN_UMUR_HARI_NUM = re.compile(
+    r"(?P<lead>\t+|\s+)(?P<umur>-?\d[\d.,]*)(?P<mid>\t+|\s+)(?P<unit>HR\b)",
+    re.IGNORECASE,
+)
 PATTERN_LUNAS_END = re.compile(r"(?:^|[\t\s])lunas\s*$", re.IGNORECASE)
+PATTERN_LUNAS_END_CAPTURE = re.compile(r"(?:^|(?P<sep>[\t\s]+))lunas\s*$", re.IGNORECASE)
 PATTERN_ISO_DT = re.compile(
     r"^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.(\d+))?)?$"
 )
@@ -128,6 +133,17 @@ PATTERN_DOT_THOUSANDS = re.compile(r"^-?\d{1,3}(?:\.\d{3})+(?:,\d+)?$")
 
 def is_true_flag(val):
     return str(val).strip().lower() in ("ya", "yes", "true", "1")
+
+
+def parse_umur_lunas_mode(raw_val):
+    val = str(raw_val).strip().lower()
+    if val in ("", "keep", "biarkan", "tetap"):
+        return "keep", True
+    if val in ("zero", "0", "nol"):
+        return "zero", True
+    if val in ("remove", "hapus", "delete", "kosong"):
+        return "remove", True
+    return "keep", False
 
 
 def normalize_header(text):
@@ -196,6 +212,69 @@ def parse_angka_desimal(val):
         return Decimal(num)
     except InvalidOperation:
         return None
+
+
+def parse_umur_jt(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    dec_val = parse_angka_desimal(val)
+    if dec_val is not None:
+        return dec_val
+    s = re.sub(r"[\u200b-\u200d\ufeff]", "", str(val).replace("\xa0", " ")).strip().lstrip("'")
+    if not s or s.lower() in ("nan", "none", "nat", "-"):
+        return None
+    m = re.fullmatch(r"(-?\d[\d.,]*)\s*HR\.?", s, re.IGNORECASE)
+    if m:
+        return parse_angka_desimal(m.group(1))
+    return None
+
+
+def format_umur_jt_str(dec_val):
+    if dec_val == dec_val.to_integral_value():
+        return str(int(dec_val))
+    norm = dec_val.normalize()
+    return format(norm, "f").replace(".", ",")
+
+
+def terapkan_umur_jt(rest, target_umur, remove_umur, sep_default):
+    m_umur_num = PATTERN_UMUR_HARI_NUM.search(rest)
+    if remove_umur:
+        if m_umur_num:
+            new_rest = rest[: m_umur_num.start()] + rest[m_umur_num.end() :]
+            if not new_rest.strip():
+                new_rest = ""
+            return new_rest, True
+        return rest, False
+    if target_umur is None:
+        return rest, False
+    umur_baru_str = format_umur_jt_str(target_umur)
+    if m_umur_num:
+        existing_raw = m_umur_num.group("umur")
+        existing_umur = parse_angka_desimal(existing_raw)
+        if (
+            existing_umur is None
+            or abs(existing_umur - target_umur) >= Decimal("0.001")
+            or existing_raw != umur_baru_str
+        ):
+            new_rest = (
+                rest[: m_umur_num.start("umur")]
+                + umur_baru_str
+                + rest[m_umur_num.end("umur") :]
+            )
+            return new_rest, True
+        return rest, False
+    umur_fragment = f"{sep_default}{umur_baru_str}{sep_default}HR"
+    m_lunas = PATTERN_LUNAS_END_CAPTURE.search(rest)
+    if m_lunas and not rest[: m_lunas.start()].rstrip().lower().endswith("belum"):
+        lunas_sep = m_lunas.group("sep") or sep_default
+        prefix = rest[: m_lunas.start()].rstrip()
+        return f"{prefix}{umur_fragment}{lunas_sep}Lunas", True
+    return f"{rest.rstrip()}{umur_fragment}", True
 
 
 def format_angka_indo(dec_val):
@@ -534,7 +613,7 @@ def ambil_semua_catatan(ws):
 def muat_grup_excel(file_path, ex_dt_name, ex_sales_name, ex_cust_name):
     df = baca_excel_aman(file_path)
     if df.empty:
-        return {}, {}, 0
+        return {}, {}, 0, False
     total_cols = len(df.columns)
     header_map = {normalize_header(c): i for i, c in enumerate(df.columns)}
 
@@ -553,11 +632,19 @@ def muat_grup_excel(file_path, ex_dt_name, ex_sales_name, ex_cust_name):
         header_map, ["Origin Faktur"], None, total_cols, "Origin Faktur"
     )
     idx_origin_sisa = find_excel_col(header_map, ["Origin Sisa"], None, total_cols, "Origin Sisa")
+    idx_origin_umur_jt = find_excel_col(
+        header_map, ["Origin Umur JT"], None, total_cols, "Origin Umur JT"
+    )
 
     if idx_origin_sisa is None:
         print(
             "--> Peringatan: kolom 'Origin Sisa' tidak ditemukan di Excel. "
             "Menggunakan fallback dari 'Nilai Faktur'."
+        )
+    if idx_origin_umur_jt is None:
+        print(
+            "--> Peringatan: kolom 'Origin Umur JT' tidak ditemukan di Excel. "
+            "Pembaruan keterangan 'XX HR' dilewati."
         )
 
     groups = {}
@@ -610,6 +697,12 @@ def muat_grup_excel(file_path, ex_dt_name, ex_sales_name, ex_cust_name):
         if origin_sisa is None:
             origin_sisa = Decimal("0") if cek_raw.lower() == "lunas" else nilai_faktur
 
+        origin_umur_jt = (
+            parse_umur_jt(row_vals[idx_origin_umur_jt])
+            if idx_origin_umur_jt is not None
+            else None
+        )
+
         no_faktur = ""
         if idx_no_faktur is not None and row_vals[idx_no_faktur] is not None:
             if not pd.isna(row_vals[idx_no_faktur]):
@@ -638,11 +731,12 @@ def muat_grup_excel(file_path, ex_dt_name, ex_sales_name, ex_cust_name):
             "nilai_faktur": nilai_faktur,
             "origin_faktur": origin_faktur,
             "origin_sisa": origin_sisa,
+            "origin_umur_jt": origin_umur_jt,
             "cek_raw": cek_raw,
             "cek_dec": parse_angka_desimal(cek_raw),
         })
 
-    return groups, group_meta, skipped_rows
+    return groups, group_meta, skipped_rows, idx_origin_umur_jt is not None
 
 
 def cocokkan_baris_ss_ke_excel(gs_rows, excel_groups, group_meta):
@@ -739,7 +833,13 @@ def cocokkan_baris_faktur(no_faktur_note, tgl_faktur_note, nilai_note, rows_exce
 
 
 def proses_pembaharuan_teks_catatan(
-    teks_lama, rows_excel, total_sisa, rewrite_note_val, cell_address
+    teks_lama,
+    rows_excel,
+    total_sisa,
+    rewrite_note_val,
+    cell_address,
+    umur_lunas_mode="keep",
+    has_umur_jt_col=False,
 ):
     if not teks_lama or not str(teks_lama).strip():
         return teks_lama, False, False, 0
@@ -795,7 +895,11 @@ def proses_pembaharuan_teks_catatan(
                 tgl_faktur_note = m_faktur.group("tgl_faktur")
                 nilai_str_note = m_faktur.group("nilai")
                 rest = m_faktur.group("rest")
-                sep_default = "\t" if ("\t" in rest or "\t" in m_faktur.group("sep1")) else " "
+                sep_default = (
+                    "\t"
+                    if ("\t" in rest or "\t" in m_faktur.group("sep1") or "\t" in m_faktur.group("sep2"))
+                    else " "
+                )
                 nilai_note = parse_angka_desimal(nilai_str_note)
 
                 r_match = cocokkan_baris_faktur(
@@ -859,6 +963,25 @@ def proses_pembaharuan_teks_catatan(
                                 rest = f"{rest.rstrip()}{sep_default}Ttp Byr: {ttp_str}"
                             ada_perubahan = True
 
+                    if rewrite_note_val and has_umur_jt_col:
+                        origin_umur_jt = r_match["origin_umur_jt"]
+                        umur_changed = False
+                        if origin_umur_jt is not None:
+                            rest, umur_changed = terapkan_umur_jt(
+                                rest, origin_umur_jt, False, sep_default
+                            )
+                        elif cek_low == "lunas":
+                            if umur_lunas_mode == "zero":
+                                rest, umur_changed = terapkan_umur_jt(
+                                    rest, Decimal("0"), False, sep_default
+                                )
+                            elif umur_lunas_mode == "remove":
+                                rest, umur_changed = terapkan_umur_jt(
+                                    rest, None, True, sep_default
+                                )
+                        if umur_changed:
+                            ada_perubahan = True
+
                     baris = (
                         f"{m_faktur.group('indent')}"
                         f"{no_faktur_note}"
@@ -884,7 +1007,7 @@ def jalankan_writeback(cfg, gc):
         return
 
     print(f"--> Membaca data hasil analisis dari: {file_target}")
-    excel_groups, group_meta, skipped_excel = muat_grup_excel(
+    excel_groups, group_meta, skipped_excel, has_umur_jt_col = muat_grup_excel(
         file_target,
         cfg["ex_dt_name"],
         cfg["ex_sales_name"],
@@ -928,6 +1051,11 @@ def jalankan_writeback(cfg, gc):
         use_number_format = is_dot_thousand_locale(locale_ss)
         mode_lbl = "numberFormat" if use_number_format else "teks"
         print(f"--> Locale SS: {locale_ss or 'default'} | Mode ribuan titik: {mode_lbl}")
+
+    if cfg["rewrite_note_val"] and has_umur_jt_col:
+        print(
+            f"--> Mode umur JT untuk faktur Lunas tanpa Origin Umur JT: {cfg['umur_lunas_mode']}"
+        )
 
     dt_serials = ambil_serial_kolom_dt(ws, col_dt_idx, len(all_values))
 
@@ -1032,6 +1160,8 @@ def jalankan_writeback(cfg, gc):
             total_sisa,
             cfg["rewrite_note_val"],
             cell_address,
+            cfg["umur_lunas_mode"],
+            has_umur_jt_col,
         )
         total_warnings += warn_cnt
         if not format_valid:
@@ -1144,6 +1274,14 @@ def main():
         "Nama dan Kota Customer",
     )
 
+    raw_umur_lunas = config.get("SS", "wback-umur-lunas", fallback="keep").strip()
+    umur_lunas_mode, umur_lunas_valid = parse_umur_lunas_mode(raw_umur_lunas)
+    if not umur_lunas_valid:
+        print(
+            f"--> Peringatan: nilai 'wback-umur-lunas' ('{raw_umur_lunas}') "
+            "tidak dikenali. Menggunakan fallback 'keep'."
+        )
+
     cfg = {
         "url": url,
         "sheet_name": config.get("SS", "url-sn", fallback="Sheet1").strip() or "Sheet1",
@@ -1153,6 +1291,7 @@ def main():
         ),
         "rep_value": is_true_flag(config.get("SS", "wback-rep-value", fallback="No")),
         "rewrite_note_val": is_true_flag(config.get("SS", "wback-rewrite-val", fallback="No")),
+        "umur_lunas_mode": umur_lunas_mode,
         "ex_dt_name": ex_dt_name,
         "ss_dt_name": ss_dt_name,
         "ex_sales_name": ex_sales_name,
